@@ -189,6 +189,59 @@ export function reedTemplate(density) {
   return requireArt(reedSlotName(density));
 }
 
+/** Hard cap. Greybox used InstancedMesh; glTF clusters must not clone a scene per plant. */
+export const MAX_REED_CLUSTERS = 72;
+
+const REED_CLUSTER_SLOTS = ['reed-dense', 'reed-sparse'];
+
+function meshLocalToRoot(root, obj) {
+  const rootInv = new THREE.Matrix4().copy(root.matrixWorld).invert();
+  return new THREE.Matrix4().multiplyMatrices(rootInv, obj.matrixWorld);
+}
+
+/**
+ * One InstancedMesh per template mesh (stems / heads / leaves). Shared geometry.
+ * Wet-grass → reed-dense.glb, shallow → reed-sparse.glb. Never reed.glb for clusters.
+ */
+export function createReedBatches(max = MAX_REED_CLUSTERS) {
+  const batches = {};
+  for (const slot of REED_CLUSTER_SLOTS) {
+    const src = requireArt(slot);
+    if (slot === 'reed-dense' && !src.getObjectByName('leaves')) {
+      const err = new Error('[art] wet-grass must instance reed-dense.glb (root leaf mass), not reed.glb');
+      console.error(err.message);
+      throw err;
+    }
+    src.updateMatrixWorld(true);
+    const parts = [];
+    src.traverse((obj) => {
+      if (!obj.isMesh || !obj.geometry) return;
+      obj.updateMatrixWorld(true);
+      const mat = Array.isArray(obj.material) ? obj.material[0].clone() : obj.material.clone();
+      const mesh = new THREE.InstancedMesh(obj.geometry, mat, max);
+      mesh.name = `${slot}:${obj.name || 'part'}`;
+      mesh.count = 0;
+      mesh.frustumCulled = false;
+      mesh.castShadow = true;
+      mesh.receiveShadow = false;
+      mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      parts.push({
+        mesh,
+        local: meshLocalToRoot(src, obj),
+        slot,
+        part: String(obj.name || '').toLowerCase(),
+      });
+    });
+    batches[slot] = parts;
+  }
+  return batches;
+}
+
+export function clusterSlotForType(type) {
+  if (type === TYPE.narrow) return 'reed-dense';
+  return 'reed-sparse';
+}
+
 function fauna(species, kind, name_zh) {
   const role = species === 'dragonfly' ? 'dragonfly' : 'bird';
   const g = cloneArt(requireArt(species), { kind, species, name_zh }, role);
@@ -217,10 +270,7 @@ export function makeDragonfly() {
 }
 
 export function makeReedCluster(density = 'lush', type) {
-  let slot = reedSlotName(density);
-  if (type === TYPE.narrow) slot = 'reed-dense';
-  else if (type === TYPE.river) slot = 'reed-sparse';
-  else if (type === TYPE.harbor) slot = 'reed';
+  let slot = type != null ? clusterSlotForType(type) : reedSlotName(density);
   const src = requireArt(slot);
   if (slot === 'reed-dense' && !src.getObjectByName('leaves')) {
     const err = new Error('[art] wet-grass must clone reed-dense.glb (root leaf mass), not reed.glb');

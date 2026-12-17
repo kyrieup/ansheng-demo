@@ -11,16 +11,20 @@ import {
 } from './world.js';
 import { countOf, landDelayMul } from './config/fauna.js';
 import { REED_GROW_DUR, REED_GROW_DUR_JITTER, easeOutCubic, delayAlongStroke } from './config/magic.js';
-import { makeBird, makeReedCluster, reedSlotName } from './art/slots.js';
+import { makeBird, createReedBatches, MAX_REED_CLUSTERS, clusterSlotForType } from './art/slots.js';
 import { audio } from './audio/hooks.js';
 import { DEFAULT_TOD } from './config/look.js';
 
-const MAX_REEDS = 1600;
-
 function densityFor(type) {
   if (type === TYPE.narrow) return 'dense';
-  if (type === TYPE.river) return 'sparse';
-  return 'single';
+  return 'sparse';
+}
+
+function capSpread(list, max) {
+  if (list.length <= max) return list;
+  const out = [];
+  for (let i = 0; i < max; i++) out.push(list[Math.floor((i + 0.5) * list.length / max)]);
+  return out;
 }
 
 function strokeWinding(strokes) {
@@ -74,12 +78,24 @@ export class Wetland {
     this.group.add(this.birdsGroup);
     this.liveBirds = new Map();
     this.reeds = [];
-    this.reedMode = 'gltf';
+    this.reedMode = 'instanced';
+    this.reedBatches = null;
+    this._dummy = new THREE.Object3D();
+    this._tmpMat = new THREE.Matrix4();
     this.tide = 0.52;
     this.tod = DEFAULT_TOD;
     this.time = 0;
     this.grid = null;
     this.strokes = [];
+  }
+
+  initReedMeshes() {
+    if (this.reedBatches) return;
+    this.reedBatches = createReedBatches(MAX_REED_CLUSTERS);
+    for (const parts of Object.values(this.reedBatches)) {
+      for (const p of parts) this.reedGroup.add(p.mesh);
+    }
+    this.reedMode = 'instanced';
   }
 
   clear() {
@@ -90,12 +106,14 @@ export class Wetland {
   }
 
   _clearReedObjects() {
-    while (this.reedGroup.children.length) {
-      this.reedGroup.remove(this.reedGroup.children[0]);
+    if (!this.reedBatches) return;
+    for (const parts of Object.values(this.reedBatches)) {
+      for (const p of parts) p.mesh.count = 0;
     }
   }
 
   rebuild(grid, strokes, _landmarks, growPath) {
+    this.initReedMeshes();
     this.grid = grid;
     this.strokes = strokes || [];
     this._placeReeds(grid, growPath);
@@ -109,14 +127,8 @@ export class Wetland {
   }
 
   snapGrow() {
-    for (const r of this.reeds) {
-      r.t = 99;
-      if (r.obj) {
-        r.obj.scale.set(1, 1, 1);
-        r.obj.visible = true;
-      }
-    }
-    this._writeReeds(0);
+    for (const r of this.reeds) r.t = 99;
+    this._writeReeds(this.time);
     for (const b of this.liveBirds.values()) {
       if (b.state === 'inbound' || b.state === 'wait') {
         b.state = 'perched';
@@ -147,9 +159,9 @@ export class Wetland {
   }
 
   _placeReeds(grid, growPath) {
+    this.initReedMeshes();
     const prev = new Map(this.reeds.map((r) => [r.key, r]));
     const next = [];
-    let spawned = false;
     for (let j = 0; j < N; j++) {
       for (let i = 0; i < N; i++) {
         const id = j * N + i;
@@ -173,66 +185,77 @@ export class Wetland {
         }
         if (hash2(i, j, 3) > keep) continue;
         const density = densityFor(type);
-        const slot = reedSlotName(density);
-        const extras = type === TYPE.narrow && inClump && hash2(i, j, 21) > 0.7 ? 1 : 0;
-        for (let k = 0; k <= extras; k++) {
-          if (next.length >= MAX_REEDS) break;
-          const spread = k ? 0.22 : 0.1;
-          const ox = (hash2(i, j, 11 + k * 3) - 0.5) * spread;
-          const oz = (hash2(i, j, 17 + k * 5) - 0.5) * spread;
-          const x = p.x + ox;
-          const z = p.y + oz;
-          const key = `reed:${i}:${j}:${k}`;
-          const yaw = hash2(i, j, 9 + k) * Math.PI * 2;
-          const old = prev.get(key);
-          if (!old) spawned = true;
-          next.push({
-            key,
-            x,
-            z,
-            yaw,
-            type,
-            density,
-            lean: (hash2(i, j, 13 + k) - 0.5) * 0.18,
-            delay: old ? old.delay : delayAlongStroke(x, z, growPath),
-            dur: old ? old.dur : REED_GROW_DUR + hash2(i, j, 2 + k) * REED_GROW_DUR_JITTER,
-            t: old ? old.t : 0,
-            obj: old && old.obj && old.obj.userData.artSlot === slot ? old.obj : null,
-          });
-        }
+        const slot = clusterSlotForType(type);
+        const ox = (hash2(i, j, 11) - 0.5) * 0.1;
+        const oz = (hash2(i, j, 17) - 0.5) * 0.1;
+        const x = p.x + ox;
+        const z = p.y + oz;
+        const key = `reed:${i}:${j}:0`;
+        const old = prev.get(key);
+        next.push({
+          key,
+          x,
+          z,
+          yaw: hash2(i, j, 9) * Math.PI * 2,
+          type,
+          density,
+          slot,
+          sdf,
+          lean: (hash2(i, j, 13) - 0.5) * 0.18,
+          delay: old ? old.delay : delayAlongStroke(x, z, growPath),
+          dur: old ? old.dur : REED_GROW_DUR + hash2(i, j, 2) * REED_GROW_DUR_JITTER,
+          t: old ? old.t : 0,
+          grow: old ? old.grow : 0,
+        });
       }
     }
 
-    const keep = new Set(next.map((r) => r.obj).filter(Boolean));
-    for (const r of prev.values()) {
-      if (r.obj && !keep.has(r.obj)) this.reedGroup.remove(r.obj);
-    }
+    const dense = capSpread(
+      next.filter((r) => r.slot === 'reed-dense'),
+      50,
+    );
+    const sparse = capSpread(
+      next.filter((r) => r.slot === 'reed-sparse'),
+      Math.max(0, MAX_REED_CLUSTERS - dense.length),
+    );
+    const capped = dense.concat(sparse);
+    const spawned = capped.some((r) => !prev.has(r.key));
 
-    this.reedMode = 'gltf';
-    for (const r of next) {
-      if (!r.obj) {
-        r.obj = makeReedCluster(r.density, r.type);
-        this.reedGroup.add(r.obj);
-      }
-      r.obj.position.set(r.x, 0, r.z);
-      r.obj.rotation.y = r.yaw;
-    }
-
-    this.reeds = next;
+    this.reeds = capped;
     this._writeReeds(this.time);
     if (spawned) audio.grow();
   }
 
   _writeReeds(time) {
+    if (!this.reedBatches) return;
     const wind = Math.sin(time * 1.15) * 0.05;
+    const dummy = this._dummy;
+    const tmp = this._tmpMat;
+    const counts = { 'reed-dense': 0, 'reed-sparse': 0 };
     for (const r of this.reeds) {
-      if (!r.obj) continue;
       const u = THREE.MathUtils.clamp((r.t - r.delay) / r.dur, 0, 1);
       const grow = easeOutCubic(u);
-      r.obj.visible = grow > 0.02;
-      r.obj.scale.set(1, Math.max(0.001, grow), 1);
-      r.obj.rotation.z = r.lean + wind * 0.35;
-      r.obj.rotation.x = wind * 0.2;
+      r.grow = grow;
+      dummy.position.set(r.x, 0, r.z);
+      dummy.rotation.set(wind * 0.2, r.yaw, r.lean + wind * 0.35);
+      const vis = grow > 0.02 ? 1 : 0.001;
+      dummy.scale.set(vis, Math.max(0.001, grow), vis);
+      dummy.updateMatrix();
+      const parts = this.reedBatches[r.slot];
+      if (!parts) continue;
+      const i = counts[r.slot]++;
+      r.instanceIndex = i;
+      for (const p of parts) {
+        tmp.copy(dummy.matrix).multiply(p.local);
+        p.mesh.setMatrixAt(i, tmp);
+      }
+    }
+    for (const slot of Object.keys(this.reedBatches)) {
+      const n = counts[slot] || 0;
+      for (const p of this.reedBatches[slot]) {
+        p.mesh.count = n;
+        p.mesh.instanceMatrix.needsUpdate = true;
+      }
     }
   }
 

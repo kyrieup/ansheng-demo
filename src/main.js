@@ -254,12 +254,13 @@ function placeTip(p) {
   sink.radius = r * 1.4;
 }
 
-function liveSoak(forceWater = false) {
+function liveSoak() {
   grid.syncTexture();
   updateIsland(island, grid, tide, { normals: false });
   applyIslandSink(island, sink);
   const now = performance.now();
-  if (forceWater || now - lastWaterMs > 90) {
+  // Do not rebuild the water index every pointermove. Island carve stays live; water at ~3 Hz or on release.
+  if (now - lastWaterMs > 300) {
     rebuildWater(water, grid, tide);
     lastWaterMs = now;
   }
@@ -480,8 +481,9 @@ canvas.addEventListener('pointerdown', (e) => {
   strokePts = [new THREE.Vector2(p.x, p.z)];
   sink.target = 0.032;
   placeTip(p);
+  lastWaterMs = performance.now();
   liveStampPoint(p.x, p.z);
-  liveSoak(true);
+  liveSoak();
   audio.strokeStart();
   canvas.setPointerCapture(e.pointerId);
 });
@@ -665,6 +667,7 @@ function frame() {
 async function boot() {
   audio.ambient();
   await loadSlots();
+  wetland.initReedMeshes();
   scene.add(makeDish());
   applyArtTextures(island, water, await loadArtTextures());
   await loadSkyFogJson();

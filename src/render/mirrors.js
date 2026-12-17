@@ -1,7 +1,8 @@
 import * as THREE from 'three';
-import { tideToWaterY } from '../world.js';
+import { tideToWaterY, TYPE } from '../world.js';
 
 const MIRROR_OPACITY = 0.32;
+const MIRROR_REED_MAX = 10;
 
 function ghostMaterials(root, bag) {
   root.traverse((obj) => {
@@ -28,9 +29,9 @@ export function createMirrors(scene) {
     group,
     mats: [],
     ducks: [],
-    stems: null,
-    heads: null,
-    reedClones: [],
+    reedGhosts: [],
+    dummy: new THREE.Object3D(),
+    tmpMat: new THREE.Matrix4(),
   };
 }
 
@@ -38,14 +39,23 @@ function clearMirrors(m) {
   while (m.group.children.length) {
     m.group.remove(m.group.children[0]);
   }
+  for (const mat of m.mats) mat.dispose();
   m.mats = [];
   m.ducks = [];
-  m.stems = null;
-  m.heads = null;
-  m.reedClones = [];
+  m.reedGhosts = [];
 }
 
-/** Rebuild duck + reed reflections only. Not a full wetland tree clone. */
+function pickMirrorReeds(reeds, max) {
+  if (!reeds?.length || max <= 0) return [];
+  const shore = reeds.filter((r) => r.type === TYPE.river || r.type === TYPE.harbor);
+  const pool = shore.length ? shore : reeds;
+  const n = Math.min(max, pool.length);
+  const out = [];
+  for (let i = 0; i < n; i++) out.push(pool[Math.floor((i + 0.5) * pool.length / n)]);
+  return out;
+}
+
+/** Duck clones + a few near-shore reed instances. Never clone every glTF cluster. */
 export function rebuildMirrors(m, wetland, tide) {
   clearMirrors(m);
   if (!wetland) {
@@ -53,24 +63,44 @@ export function rebuildMirrors(m, wetland, tide) {
     return;
   }
 
-  if (wetland.reedMode === 'gltf') {
-    for (const r of wetland.reeds) {
-      if (!r.obj) continue;
-      const c = r.obj.clone(true);
-      ghostMaterials(c, m.mats);
-      m.group.add(c);
-      m.reedClones.push({ src: r.obj, clone: c });
+  const picks = pickMirrorReeds(wetland.reeds, MIRROR_REED_MAX);
+  if (wetland.reedBatches && picks.length) {
+    const dummy = m.dummy;
+    const tmp = m.tmpMat;
+    const bySlot = { 'reed-dense': [], 'reed-sparse': [] };
+    for (const r of picks) {
+      if (bySlot[r.slot]) bySlot[r.slot].push(r);
     }
-  } else if (wetland.stems && wetland.heads) {
-    const stems = wetland.stems.clone();
-    const heads = wetland.heads.clone();
-    stems.frustumCulled = false;
-    heads.frustumCulled = false;
-    ghostMaterials(stems, m.mats);
-    ghostMaterials(heads, m.mats);
-    m.group.add(stems, heads);
-    m.stems = stems;
-    m.heads = heads;
+    for (const slot of Object.keys(bySlot)) {
+      const list = bySlot[slot];
+      const parts = wetland.reedBatches[slot];
+      if (!list.length || !parts) continue;
+      for (const p of parts) {
+        const ghostMat = p.mesh.material.clone();
+        ghostMat.transparent = true;
+        ghostMat.opacity = MIRROR_OPACITY;
+        ghostMat.depthWrite = false;
+        m.mats.push(ghostMat);
+        const ghost = new THREE.InstancedMesh(p.mesh.geometry, ghostMat, list.length);
+        ghost.count = list.length;
+        ghost.frustumCulled = false;
+        ghost.castShadow = false;
+        ghost.receiveShadow = false;
+        ghost.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+        for (let i = 0; i < list.length; i++) {
+          const r = list[i];
+          dummy.position.set(r.x, 0, r.z);
+          dummy.rotation.set(0, r.yaw, r.lean);
+          dummy.scale.set(1, Math.max(0.001, r.grow || 1), 1);
+          dummy.updateMatrix();
+          tmp.copy(dummy.matrix).multiply(p.local);
+          ghost.setMatrixAt(i, tmp);
+        }
+        ghost.instanceMatrix.needsUpdate = true;
+        m.group.add(ghost);
+        m.reedGhosts.push({ part: p, mesh: ghost, list });
+      }
+    }
   }
 
   for (const b of wetland.liveBirds.values()) {
@@ -98,21 +128,23 @@ export function applyTideMirrors(m, tide) {
 /** Follow grow / bob without cloning the tree. */
 export function syncMirrors(m, wetland) {
   if (!m || !wetland) return;
-  if (m.stems && wetland.stems) {
-    m.stems.count = wetland.stems.count;
-    m.stems.instanceMatrix.copy(wetland.stems.instanceMatrix);
-    m.stems.instanceMatrix.needsUpdate = true;
-  }
-  if (m.heads && wetland.heads) {
-    m.heads.count = wetland.heads.count;
-    m.heads.instanceMatrix.copy(wetland.heads.instanceMatrix);
-    m.heads.instanceMatrix.needsUpdate = true;
-  }
-  for (const r of m.reedClones) {
-    r.clone.position.copy(r.src.position);
-    r.clone.rotation.copy(r.src.rotation);
-    r.clone.scale.copy(r.src.scale);
-    r.clone.visible = r.src.visible;
+  if (m.reedGhosts?.length) {
+    const dummy = m.dummy;
+    const tmp = m.tmpMat;
+    const wind = Math.sin(wetland.time * 1.15) * 0.05;
+    for (const g of m.reedGhosts) {
+      for (let i = 0; i < g.list.length; i++) {
+        const r = g.list[i];
+        dummy.position.set(r.x, 0, r.z);
+        dummy.rotation.set(wind * 0.2, r.yaw, r.lean + wind * 0.35);
+        const vis = (r.grow || 0) > 0.02 ? 1 : 0.001;
+        dummy.scale.set(vis, Math.max(0.001, r.grow || 0.001), vis);
+        dummy.updateMatrix();
+        tmp.copy(dummy.matrix).multiply(g.part.local);
+        g.mesh.setMatrixAt(i, tmp);
+      }
+      g.mesh.instanceMatrix.needsUpdate = true;
+    }
   }
   for (const d of m.ducks) {
     d.clone.position.copy(d.src.position);
